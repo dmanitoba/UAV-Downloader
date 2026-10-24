@@ -112,6 +112,16 @@ MAX_PERSIST_ROWS = 1000
 HARD_LOAD_LIMIT = 5000
 CSV_PATH = config.queue_csv_path()
 ERR_BLOCKED = '__cf_blocked__'
+# Local fork addition, not upstream: /mnt/4X/bin/jav-queue-bridge writes
+# clipboard content prefixed with this marker when the Stash "Details
+# Extended" plugin's own "+ Queue" button fires - that scene was already
+# deliberately confirmed/selected on the Stash side, so _clipboard_poll
+# below queues it immediately instead of only pre-filling the URL field
+# for a manual Add click the way an ordinary, unmarked clipboard copy
+# does since upstream's "reviewed queue workflows" change (see git log
+# -S"convenience hint only" on this file). Keep this marker in sync with
+# jav-queue-bridge/bridge.py's own clipboard_copy() caller.
+BRIDGE_CLIPBOARD_MARKER = 'UAV-QUEUE-BRIDGE:v1\n'
 
 SITES = {
     'JableTV': {'browser': JableTVBrowser},
@@ -5881,6 +5891,30 @@ class ModernApp(ctk.CTk):
         finally:
             self._dest_var.set(current)
 
+    # Local fork addition, not upstream - see BRIDGE_CLIPBOARD_MARKER's own
+    # comment. Mirrors _download_url's add_item()+enqueue() pair (just the
+    # direct-video-URL branch; jav-queue-bridge only ever hands over single
+    # scene URLs, never a listing/actress page to crawl) rather than the
+    # old pre-review clipboard code's bare add_item() call, which stopped
+    # being enough on its own once enqueue() became the thing that actually
+    # starts/schedules a task.
+    def _queue_bridge_urls(self, urls):
+        if not urls or not self._preflight_download_destination():
+            return
+        dest = self._dest_var.get() or 'download'
+        resolution = config.get_resolution_pref()
+        filename_template = config.get_filename_template()
+        due = next_schedule_epoch(config.get_download_schedule())
+        existing = {i.url for i in self._dlmgr.get_items()}
+        for url in urls:
+            if url in existing or not M3U8Sites.VaildateUrl(url):
+                continue
+            self._dlmgr.add_item(
+                url, state='等待中', dest=dest, resolution=resolution,
+                filename_template=filename_template)
+            self._dlmgr.enqueue(url, dest, not_before=due)
+            existing.add(url)
+
     # ── Clipboard monitor (main-thread safe) ─────────────────────────
     def _clipboard_poll(self):
         if self._is_closing:
@@ -5895,22 +5929,26 @@ class ModernApp(ctk.CTk):
             clp = self.clipboard_get()
             if isinstance(clp, str) and 0 < len(clp) <= 2048 and clp != self._clp_text:
                 self._clp_text = clp
-                url = clp.strip()
-                field = getattr(self, '_dl_url_var', None)
-                if (field is not None and field.get() in ('', getattr(self, '_last_clipboard_hint', None))
-                        and url.startswith('https://')
-                        and not any(c.isspace() or ord(c) < 32 for c in url)):
-                    parts = urlsplit(url)
-                    # Passive hints should never surface unrelated links,
-                    # arbitrary query/fragment secrets, or replace typed text.
-                    plain_query = not parts.query or (
-                        parts.hostname in {'hanime1.me', 'www.hanime1.me'} and
-                        parts.path.rstrip('/') == '/watch' and re.fullmatch(r'v=[0-9]+', parts.query))
-                    if (plain_query and not parts.fragment and parts.username is None
-                            and parts.password is None and parts.port in (443, None)
-                            and (M3U8Sites.VaildateUrl(url) or self._is_listing_url(url))):
-                        field.set(url)
-                        self._last_clipboard_hint = url
+                if clp.startswith(BRIDGE_CLIPBOARD_MARKER):
+                    self._queue_bridge_urls(
+                        extract_urls(clp[len(BRIDGE_CLIPBOARD_MARKER):]))
+                else:
+                    url = clp.strip()
+                    field = getattr(self, '_dl_url_var', None)
+                    if (field is not None and field.get() in ('', getattr(self, '_last_clipboard_hint', None))
+                            and url.startswith('https://')
+                            and not any(c.isspace() or ord(c) < 32 for c in url)):
+                        parts = urlsplit(url)
+                        # Passive hints should never surface unrelated links,
+                        # arbitrary query/fragment secrets, or replace typed text.
+                        plain_query = not parts.query or (
+                            parts.hostname in {'hanime1.me', 'www.hanime1.me'} and
+                            parts.path.rstrip('/') == '/watch' and re.fullmatch(r'v=[0-9]+', parts.query))
+                        if (plain_query and not parts.fragment and parts.username is None
+                                and parts.password is None and parts.port in (443, None)
+                                and (M3U8Sites.VaildateUrl(url) or self._is_listing_url(url))):
+                            field.set(url)
+                            self._last_clipboard_hint = url
         except (tk.TclError, Exception):
             pass
         finally:
