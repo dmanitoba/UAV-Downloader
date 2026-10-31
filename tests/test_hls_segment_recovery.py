@@ -58,7 +58,7 @@ def _merge_fixture(tmp_path):
     job, calls = _job(tmp_path, '#EXTM3U\n#EXTINF:1,\na\n#EXTINF:1,\nb\n',
                       {'a': (200, PACKET), 'b': (200, PACKET)})
     del job._mergeMp4Chunks
-    job._remux_to_mp4 = lambda *_: False
+    job._remux_to_mp4 = lambda *_, **__: False
     return job, calls
 
 
