@@ -97,12 +97,22 @@ def test_clipboard_poll_still_only_hints_for_unmarked_clipboard_text():
     app._is_closing = False
     app._rebuilding = False
     app._clp_text = ''
+    # Unset on a bare __new__() instance, and tkinter.Widget.__getattr__
+    # delegates missing attrs to self.tk (also unset here), which recurses
+    # forever instead of raising - set it directly to dodge that recursion.
+    app._last_clipboard_hint = None
     app.clipboard_get = lambda: 'https://supjav.com/419986.html'
     app.after = lambda *a, **kw: None
     bridge_calls = []
     app._queue_bridge_urls = lambda urls: bridge_calls.append(list(urls))
     hints = []
-    app._dl_url_var = types.SimpleNamespace(set=lambda v: hints.append(v))
+    # Upstream's passive-hint validation (see browse.py's _clipboard_poll)
+    # only overwrites the field when it is still empty or matches the last
+    # hint, so the mock field needs a real get(), not just set().
+    field_value = ['']
+    app._dl_url_var = types.SimpleNamespace(
+        get=lambda: field_value[0],
+        set=lambda v: (hints.append(v), field_value.__setitem__(0, v)))
 
     app._clipboard_poll()
 
