@@ -215,6 +215,7 @@ class DownloadItem:
         'job_id', 'site', 'resolution', 'filename_template', 'thumbnail',
         'eta', 'error_code', 'retry_count', 'next_retry_at',
         'not_before', 'created_at', 'updated_at', 'partial_prefix', 'saved_prefix',
+        'delivered',
     )
 
     def __init__(
@@ -228,6 +229,10 @@ class DownloadItem:
         self.state = state
         self.progress = 0
         self.partial_prefix = self.saved_prefix = None
+        # Local fork addition: what the finished file really is, from the
+        # job's own delivery_note, e.g. "720p from Streamtape". Contains a
+        # warning sign when something better was listed but not obtainable.
+        self.delivered = ''
         self.speed = ''
         self.error = ''
         self.dest = dest or ''
@@ -720,6 +725,9 @@ class DownloadManager:
         url = task.url
         receipts = None
         self._set_context_state(task, '準備中')
+        with self._lock:
+            if url in self._items:
+                self._items[url].delivered = ''
         try:
             self._prep_sem.acquire()
             try:
@@ -800,6 +808,10 @@ class DownloadManager:
             if job._cancel_job or self._context_cancelled(task):
                 self._complete_download(task, '已取消')
                 return
+            with self._lock:
+                item = self._items.get(url)
+                if item is not None:
+                    item.delivered = str(getattr(job, 'delivery_note', '') or '')
             mode = normalize_subtitle_mode(self._subtitle_mode_getter())
             if mode != 'none':
                 if self._queue_subtitle(task, mode):
@@ -1331,6 +1343,7 @@ class DownloadManager:
                 '字幕來源證據', '工作 ID', '網站', '解析度',
                 '檔名範本', '縮圖', '錯誤', '錯誤代碼',
                 '重試次數', '排程時間', '建立時間', '更新時間', '部分匯出驗證',
+                '實際畫質',
             ])
             for item in items:
                 key = ''
@@ -1351,7 +1364,7 @@ class DownloadManager:
                             item.filename_template, item.thumbnail,
                             item.error, item.error_code, item.retry_count,
                             item.not_before, item.created_at,
-                            item.updated_at, key])
+                            item.updated_at, key, item.delivered])
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -1399,6 +1412,7 @@ class DownloadManager:
                             pass
                         item.speed = row.get('速度', '') or ''
                         item.error = row.get('錯誤', '') or ''
+                        item.delivered = row.get('實際畫質', '') or ''
                         saved_code = row.get('錯誤代碼', '') or ''
                         # v3.8.3 used one code for refusals and transient gaps.
                         if saved_code == 'incomplete_segments':
@@ -5751,8 +5765,9 @@ class ModernApp(ctk.CTk):
         resolution = item.resolution or config.get_resolution_pref()
         detail = T(
             'job_details', site=item.site or site_name(item.url),
-            code=video_code(item.url, display_name), resolution=resolution)
-        detail_color = TEXT_DIM
+            code=video_code(item.url, display_name),
+            resolution=item.delivered or resolution)
+        detail_color = WARNING if '⚠' in item.delivered else TEXT_DIM
         if item.error and item.state in (
                 '未完成', '封鎖/解析失敗', '已下載', '下載中'):
             if item.error == ERR_BLOCKED:
@@ -5899,6 +5914,7 @@ class ModernApp(ctk.CTk):
             'url': item.url,
             'destination': item.dest,
             'resolution': item.resolution,
+            'delivered': item.delivered,
             'filename_template': item.filename_template,
             'error_code': item.error_code,
             'error': item.error,

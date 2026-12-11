@@ -1,20 +1,31 @@
 #!/usr/bin/env python
 # coding: utf-8
-"""Print the highest video resolution (height in pixels) and page title for a
-supported source URL, without downloading any video/segment data.
+"""Print the video resolution (height in pixels) a download of a supported
+source URL would really deliver, plus the page title, without downloading it.
 
 Usage: probe_resolution.py <url>
 
-Prints one line of JSON to stdout: {"resolution": <str>, "title": <str>}
-  resolution is e.g. "1080" (tallest variant in the source's master m3u8),
-  or "unknown" if the source has no master playlist (single-quality stream)
-  or resolved to a direct-MP4 fallback (e.g. SupJav Streamtape) where height
-  can't be read without downloading.
-  title is the page's video title, or "" if unavailable — useful for sites
-  (e.g. SupJav numeric-ID URLs) where the JAV code isn't in the URL itself.
+Prints one line of JSON to stdout. Always present:
+  resolution  "1080" etc. - the best quality that can actually be completed,
+              NOT the best one advertised. For SupJav each mirror's segments
+              are sampled first, because FST routinely lists 1080p streams in
+              which ~10% of the segments are permanently blank.
+              "unknown" - a playable source exists but has no readable height.
+              "none"    - the page loaded, but every source on it is dead.
+  title       the page's video title, or "" if unavailable - useful for sites
+              (e.g. SupJav numeric-ID URLs) where the JAV code isn't in the
+              URL itself.
+SupJav only, omitted when empty:
+  source          which mirror delivers `resolution` (FST, EVS, ST, ...)
+  listed          a higher quality that is advertised but cannot be completed
+  listed_source   the mirror advertising it
+  problem         why it can't be completed
+  transient       mirrors that failed in a way that may pass. A caller that
+                  caches should re-check these rather than keep the answer.
 
 Exit code is nonzero (with a message on stderr) if the URL is unsupported or
-the source couldn't be reached at all.
+the source couldn't be reached at all. That is never a fact about the video:
+do not cache it.
 """
 
 import os as _os, ssl as _ssl
@@ -34,54 +45,77 @@ try:
 except Exception:
     pass
 
+import contextlib
 import json
 import sys
 
 from uav_downloader import sites as M3U8Sites
 from uav_downloader.sites.base import _variant_height_bw
+from uav_downloader.sites.supjav import NoPlayableSourceError, _is_settled_failure
+
+
+def _probe_supjav(site):
+    found = site.assess_sources()
+    result = {'resolution': str(found['height'] or 'unknown')}
+    if found['source']:
+        result['source'] = found['source']
+    elif not found['transient']:
+        result['resolution'] = 'none'  # every source was examined and is unusable
+    if (found['listed'] or 0) > (found['height'] or 0):
+        result.update(listed=str(found['listed']),
+                      listed_source=found['listed_source'], problem=found['problem'])
+    if found['transient']:
+        result['transient'] = found['transient']
+    return result
+
+
+def _probe_generic(site):
+    m3u8url = getattr(site, '_m3u8url', None)
+    if not m3u8url:
+        return {'resolution': 'unknown'}  # direct MP4: no playlist to inspect
+    try:
+        m3u8obj = site._load_m3u8(m3u8url)
+    except Exception:
+        if getattr(site, '_direct_url', None):
+            return {'resolution': 'unknown'}  # dead HLS, playable direct MP4
+        raise
+    heights = [h for h, _bw in (_variant_height_bw(p) for p in (m3u8obj.playlists or [])) if h]
+    return {'resolution': str(max(heights)) if heights else 'unknown'}
+
+
+def probe(url):
+    """-> (result dict, '') or (None, reason it could not be determined)."""
+    # CreateSite's __init__ already calls get_url_infos() internally.
+    site = M3U8Sites.CreateSite(url, silence=True)
+    if site is None:
+        return None, f'unsupported URL: {url}'
+    if not site.is_url_vaildate():
+        error = getattr(site, '_last_error', None)
+        failures = getattr(site, '_source_failures', {})
+        if isinstance(error, NoPlayableSourceError) and all(
+                _is_settled_failure(exc) for exc in failures.values()):
+            return {'resolution': 'none', 'title': error.title}, ''
+        return None, f'no playable source found: {url} ({error})'
+    try:
+        result = (_probe_supjav(site) if hasattr(site, 'assess_sources')
+                  else _probe_generic(site))
+    except Exception as exc:
+        return None, f'failed to inspect source: {exc}'
+    result['title'] = getattr(site, '_targetName', None) or ''
+    return result, ''
 
 
 def main():
     if len(sys.argv) != 2:
         print("usage: probe_resolution.py <url>", file=sys.stderr)
         return 2
-
-    url = sys.argv[1]
-    # CreateSite's __init__ already calls get_url_infos() internally.
-    site = M3U8Sites.CreateSite(url, silence=True)
-    if site is None:
-        print(f"unsupported URL: {url}", file=sys.stderr)
+    # Site code reports progress and errors with print(); callers parse stdout.
+    with contextlib.redirect_stdout(sys.stderr):
+        result, problem = probe(sys.argv[1])
+    if result is None:
+        print(problem, file=sys.stderr)
         return 1
-    if not site.is_url_vaildate():
-        print(f"no playable source found: {url}", file=sys.stderr)
-        return 1
-
-    title = getattr(site, '_targetName', None) or ''
-
-    m3u8url = getattr(site, '_m3u8url', None)
-    if not m3u8url:
-        # e.g. SupJav resolved to a Streamtape direct MP4 with no m3u8 to inspect.
-        print(json.dumps({"resolution": "unknown", "title": title}))
-        return 0
-
-    try:
-        m3u8obj = site._load_m3u8(m3u8url)
-    except Exception as exc:
-        if getattr(site, '_direct_url', None):
-            # The resolved HLS mirror is dead (e.g. SupJav sometimes only has
-            # one working embed and it 502s), but a direct-MP4 fallback (e.g.
-            # Streamtape) is still playable - same "no inspectable master
-            # playlist" case as the `not m3u8url` branch above, not a real
-            # failure. start_download() already falls back to this URL; this
-            # probe has no download to retry, so it just reports unknown.
-            print(json.dumps({"resolution": "unknown", "title": title}))
-            return 0
-        print(f"failed to load m3u8: {exc}", file=sys.stderr)
-        return 1
-
-    heights = [h for h, _bw in (_variant_height_bw(p) for p in (m3u8obj.playlists or [])) if h]
-    resolution = str(max(heights)) if heights else "unknown"
-    print(json.dumps({"resolution": resolution, "title": title}))
+    print(json.dumps(result))
     return 0
 
 

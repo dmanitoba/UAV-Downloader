@@ -4,6 +4,7 @@
 import re
 import html
 import os
+import subprocess
 import time
 import concurrent.futures
 import base64
@@ -20,7 +21,9 @@ import threading as _threading
 import concurrent.futures as _futures
 from urllib.parse import quote, urlsplit, urljoin, parse_qsl, urlencode
 from uav_downloader.sites.base import *
-from uav_downloader.sites.base import _get_session, _variant_height_bw
+from uav_downloader.sites.base import (
+    _get_session, _http_get, _is_valid_ts_segment, _no_window_kwargs,
+    _variant_height_bw)
 from uav_downloader.sites.missav import _unpack_js_eval
 from bs4 import BeautifulSoup
 from uav_downloader.i18n import sites as site_i18n
@@ -32,6 +35,129 @@ _BLOCKED_MSG = "所有鏡像都被 Cloudflare 阻擋（可能是你的網路/IP 
 _DIRECT_RANGE_WORKERS = 4
 _DIRECT_RANGE_RETRIES = 4
 _DIRECT_RETRY_BASE_DELAY = 1.0
+
+# Local fork addition, not upstream (everything down to _SourceReport, and the
+# "source health" section of SiteSupJav). FST hides MPEG-TS behind a 70-byte
+# PNG on an image CDN, and that CDN answers roughly one segment in ten with
+# HTTP 200 and ONLY the PNG. Those blanks are permanent (a fresh playlist, a
+# cache-busting query and no-cache headers all return the same 70 bytes), so
+# such a stream can never be completed - but it used to take ~90% of a 3 GB
+# download plus every retry round to find that out, after which the job
+# silently fell through to a lower-quality mirror.
+#
+# 60 evenly spaced samples miss an 8%-blank stream about 0.7% of the time;
+# _scrape's own guard catches whatever slips past.
+_SEGMENT_SAMPLES = 60
+# No harder on a host than a download itself: at 12 at once LUC starts
+# answering 403 for a while, which would sabotage the download being checked.
+# FST's segments sit on a large image CDN that shows no such limit.
+_SAMPLE_WORKERS = 4
+_SAMPLE_WORKERS_BY_SOURCE = {'FST': 12}
+_SAMPLE_BYTES = 2048
+_SOURCE_RETRY_DELAY = 1.0
+_SOURCE_LABELS = {'ST': 'Streamtape'}
+_IMAGE_MAGIC = (b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF8', b'RIFF')
+
+
+class NoPlayableSourceError(Exception):
+    """The video page loaded, but none of its mirrors yielded a media URL."""
+
+    def __init__(self, message, title=''):
+        super().__init__(message)
+        self.title = title
+
+
+# Set by _transform_segment, read by _scrape on the same worker thread.
+_blank_seen = _threading.local()
+
+
+class SourceUnusableError(Exception):
+    """This mirror can never produce a complete file, however often retried."""
+
+
+def _is_empty_wrapper(data):
+    """A complete small image with no MPEG-TS behind it: a blank segment.
+
+    Deliberately not "anything short that isn't TS" - a brief HTML or JSON
+    error page served with HTTP 200 is a passing condition, not a blank.
+    """
+    return (len(data) <= _SAMPLE_BYTES and data.startswith(_IMAGE_MAGIC)
+            and not _strip_fake_header(data))
+
+
+class _SourceReport:
+    """What one HLS mirror would actually deliver, judged without downloading it."""
+
+    __slots__ = ('height', 'sampled', 'blank', 'failed', 'fragmented')
+
+    def __init__(self, height=None, sampled=0, blank=0, failed=0, fragmented=False):
+        self.height = height
+        self.sampled = sampled
+        self.blank = blank
+        self.failed = failed
+        self.fragmented = fragmented
+
+    @property
+    def problem(self):
+        """Why this source cannot be completed, or '' if it looks usable.
+
+        Wording matters: classify_download_problem() greps error text, so this
+        avoids words it keys on ("blocked", "not found", "connection", ...).
+        """
+        if self.fragmented:
+            return 'uses fragmented MP4, which this downloader cannot assemble'
+        if self.blank:
+            return f'is incomplete ({self.blank} of {self.sampled} sampled segments are blank)'
+        return ''
+
+    @property
+    def unreachable(self):
+        """Too few samples answered to say anything about completeness."""
+        return self.sampled > 0 and self.failed * 2 > self.sampled
+
+
+def _is_settled_failure(exc):
+    """True when asking again soon cannot plausibly give a different answer.
+
+    Everything else (timeouts, 429/5xx, resets, challenges) is transient, and
+    callers must not present its absence as a fact about the video.
+    """
+    if isinstance(exc, (ValueError, SourceUnusableError)):
+        return True  # unsafe/malformed provider data, not a network condition
+    return bool(re.search(
+        r'HTTP (?:404|410)\b|Could not resolve host|certificate', str(exc)))
+
+
+def _media_height(source, referer=None):
+    """Real video height of a local file or direct MP4 URL, or None.
+
+    Reads only the container header. ffmpeg rather than ffprobe because it is
+    the one binary this project already guarantees (locate_ffmpeg).
+    """
+    ffmpeg = locate_ffmpeg()
+    if not ffmpeg:
+        return None
+    command = [ffmpeg, '-hide_banner', '-nostdin']
+    if referer is not None:
+        # ffmpeg does its own networking, so it would silently bypass a
+        # configured proxy. Not knowing the height is better than that.
+        if any(config.proxy_request_kwargs().get('proxies', {}).values()):
+            return None
+        command += ['-protocol_whitelist', 'https,tls,tcp',
+                    '-rw_timeout', '15000000',
+                    '-headers', f'Referer: {referer}\r\n']
+    try:
+        result = subprocess.run(
+            command + ['-i', source], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=30, **_no_window_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(
+        r'Stream #.*?Video:.*?\b\d{2,5}x(\d{2,5})\b',
+        result.stderr.decode('utf-8', errors='replace'))
+    return int(match.group(1)) if match else None
+
 
 _browser_scraper = None
 _browser_scraper_lock = _threading.Lock()
@@ -342,7 +468,10 @@ class SiteSupJav(M3U8Crawler):
     direct_default_referer = 'https://supjav.com/'
 
     def _transform_segment(self, data):
-        return _strip_fake_header(data)
+        stripped = _strip_fake_header(data)
+        if not stripped and _is_empty_wrapper(data):
+            _blank_seen.hit = True
+        return stripped
 
     _direct_url = None
     _direct_referer = None
@@ -407,22 +536,29 @@ class SiteSupJav(M3U8Crawler):
         chosen). Returns None, never raises, on any failure - including a
         mirror whose playlist is single-quality and so has no
         #EXT-X-STREAM-INF variants to read a height from."""
-        try:
-            response = scraper.get(
-                media_url, headers=source_headers, timeout=15,
-                **config.proxy_request_kwargs())
-            if response.status_code != 200 or '#EXTM3U' not in (response.text or ''):
-                return None
-            m3u8obj = m3u8.loads(response.text, uri=media_url)
-            heights = [h for h, _bw in (_variant_height_bw(p) for p in (m3u8obj.playlists or [])) if h]
-            return max(heights) if heights else None
-        except Exception:
-            return None
+        # Second attempt on a transport error only: losing this ranks a 1080p
+        # mirror below a 720p one, which then wins the download.
+        for attempt in range(2):
+            try:
+                response = scraper.get(
+                    media_url, headers=source_headers, timeout=15,
+                    **config.proxy_request_kwargs())
+                if response.status_code != 200 or '#EXTM3U' not in (response.text or ''):
+                    return None
+                m3u8obj = m3u8.loads(response.text, uri=media_url)
+                heights = [h for h, _bw in (_variant_height_bw(p) for p in (m3u8obj.playlists or [])) if h]
+                return max(heights) if heights else None
+            except Exception as exc:
+                if attempt or _is_settled_failure(exc):
+                    return None
+                time.sleep(_SOURCE_RETRY_DELAY)
+        return None
 
     def get_url_infos(self):
         self._direct_url = None
         self._direct_referer = None
         self._hls_sources = []
+        self._source_failures = {}
         with _make_scraper() as scraper:
             def _validate(resp):
                 return 'data-link' in resp.text
@@ -443,7 +579,15 @@ class SiteSupJav(M3U8Crawler):
                 if name not in servers:
                     continue
                 try:
-                    media_url, source_headers = self._resolve_server(scraper, name, servers[name])
+                    try:
+                        media_url, source_headers = self._resolve_server(scraper, name, servers[name])
+                    except Exception as exc:
+                        # One retry: dropping a mirror over a single bad
+                        # response quietly costs the best quality available.
+                        if isinstance(exc, MirrorsBlockedError) or _is_settled_failure(exc):
+                            raise
+                        time.sleep(_SOURCE_RETRY_DELAY)
+                        media_url, source_headers = self._resolve_server(scraper, name, servers[name])
                     if not media_url:
                         continue
                     if name == 'ST':
@@ -451,12 +595,14 @@ class SiteSupJav(M3U8Crawler):
                         self._direct_referer = source_headers['Referer']
                     elif not any(url == media_url for _, url, _ in self._hls_sources):
                         self._hls_sources.append((name, media_url, source_headers))
-                except Exception:
+                except Exception as exc:
                     # Resolve every remaining source even if one host is blocked.
+                    self._source_failures[name] = exc
                     continue
             if not self._direct_url and not self._hls_sources:
-                raise Exception("此影片目前無可用下載來源（頁面來源 " + ', '.join(servers) +
-                                "；來源失效、存取受限或播放器改版）")
+                raise NoPlayableSourceError(
+                    "此影片目前無可用下載來源（頁面來源 " + ', '.join(servers) +
+                    "；來源失效、存取受限或播放器改版）", _extract_title(soup))
 
             # SupJav's mirrors are independent encodes, not just redundant
             # hosts for the same stream - one mirror topping out at 720p
@@ -508,28 +654,244 @@ class SiteSupJav(M3U8Crawler):
         # the target filename).
         return bool(self._m3u8url or getattr(self, '_direct_url', None))
 
+    # ---- source health (local fork addition, see _SEGMENT_SAMPLES) ----
+
+    _blank_segment = None      # index of a confirmed blank, once one is seen
+    _hls_source_name = ''
+    _range_ignored = False
+    delivery_note = ''         # e.g. "720p from Streamtape ⚠ 1080p on FST is ..."
+
+    def _inspect_source(self):
+        """Judge the current HLS source (self._m3u8url) without downloading it.
+
+        Follows the same variant selection as _create_m3u8, so the report is
+        about the stream a download would really use. Raises whatever the
+        playlist requests raise.
+        """
+        self._range_ignored = False
+        playlist = self._load_m3u8(self._m3u8url)
+        base = self._playlist_base(playlist, self._m3u8url)
+        report = _SourceReport()
+        if playlist.playlists:
+            best = select_variant(
+                playlist.playlists, getattr(self, '_resolution_pref', 'highest'))
+            if best:
+                report.height = _variant_height_bw(best)[0]
+                playlist, base = self._getm3u8PlayList(best.uri, base)
+        if getattr(playlist, 'segment_map', None):
+            report.fragmented = True
+            return report
+
+        segments = playlist.segments or []
+        step = max(1.0, len(segments) / _SEGMENT_SAMPLES)
+        picks = [segments[int(i * step)]
+                 for i in range(min(len(segments), _SEGMENT_SAMPLES))]
+        if not picks:
+            return report
+
+        def sample(segment):
+            if self._cancel_job:
+                return None
+            encrypted = segment.key is not None and segment.key.method != 'NONE'
+            url = urljoin(base, segment.uri)
+            # A blank is only believed when it is blank twice running: one
+            # odd answer must not condemn a good stream.
+            verdict = self._segment_is_blank(url, encrypted)
+            return self._segment_is_blank(url, encrypted) if verdict else verdict
+
+        # Serially first: a host that ignores Range would otherwise send
+        # _SEGMENT_SAMPLES whole segments just to be measured.
+        first = sample(picks[0])
+        verdicts = [first]
+        if not self._range_ignored:
+            workers = _SAMPLE_WORKERS_BY_SOURCE.get(
+                self._hls_source_name, _SAMPLE_WORKERS)
+            with _futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                verdicts += pool.map(sample, picks[1:])
+        report.sampled = len(verdicts)
+        report.blank = verdicts.count(True)
+        report.failed = verdicts.count(None)
+        return report
+
+    def _segment_is_blank(self, url, encrypted):
+        """True = blank, False = has data, None = no usable answer."""
+        try:
+            response = _http_get(
+                url, {**self._m3u8_headers(), 'Range': f'bytes=0-{_SAMPLE_BYTES - 1}'},
+                timeout=12)
+            body = response.content or b''
+            if response.status_code not in (200, 206):
+                return None
+            span = _content_range(response.headers.get('content-range'))
+            if span is None and len(body) > _SAMPLE_BYTES:
+                self._range_ignored = True
+            if (span[2] if span else len(body)) > _SAMPLE_BYTES:
+                return False
+        except Exception:
+            return None
+        # The whole object arrived, so it can be judged outright. Ciphertext
+        # cannot be unwrapped here; only "too short to hold a packet" counts.
+        if _is_empty_wrapper(body) or (encrypted and 0 < len(body) < 188):
+            return True
+        if encrypted or _is_valid_ts_segment(_strip_fake_header(body)):
+            return False
+        return None
+
+    def assess_sources(self):
+        """What start_download() would deliver, without downloading anything.
+
+        `listed` is the best quality a mirror advertises; `height` is the best
+        one that can really be completed, in the order a download tries them.
+        `transient` names mirrors that failed in a way that may pass, so the
+        caller knows the answer could still improve.
+        """
+        result = {'height': None, 'source': '', 'listed': None,
+                  'listed_source': '', 'problem': '', 'transient': []}
+        for name, exc in getattr(self, '_source_failures', {}).items():
+            if not _is_settled_failure(exc):
+                result['transient'].append(name)
+        for name, media_url, source_headers in self._hls_sources:
+            self._hls_source_name = name
+            self._m3u8url, self._extra_headers = media_url, source_headers
+            report = None
+            for attempt in range(2):
+                try:
+                    report = self._inspect_source()
+                    break
+                except Exception as exc:
+                    if _is_settled_failure(exc) or self._is_taken_down(media_url):
+                        break
+                    if attempt:
+                        result['transient'].append(name)
+                    else:
+                        time.sleep(_SOURCE_RETRY_DELAY)
+            if report is None:
+                continue
+            if report.unreachable:
+                result['transient'].append(name)
+                continue
+            if report.problem:
+                if (report.height or 0) > (result['listed'] or 0):
+                    result.update(listed=report.height, listed_source=name,
+                                  problem=report.problem)
+                continue
+            result.update(height=report.height, source=name)
+            return result
+        if self._direct_url:
+            result.update(source='ST', height=_media_height(
+                self._direct_url, self._direct_referer or self.direct_default_referer))
+            if result['height'] is None:
+                result['transient'].append('ST')
+        return result
+
+    def _is_taken_down(self, url):
+        """Cloudflare's 403 for a terminated zone looks like a challenge to
+        _load_m3u8, but unlike one it is permanent."""
+        try:
+            response = self._media_get(url, timeout=12)
+            return (response.status_code == 403
+                    and 'Website Access Blocked' in (response.text or ''))
+        except Exception:
+            return False
+
+    def _source_problem(self):
+        """(height, reason) when the current source is certain to fail."""
+        try:
+            if self._cancel_job or self.is_target_video_exist():
+                return None, ''
+            self._progress_unit = 'preparing'
+            report = self._inspect_source()
+            return report.height, report.problem
+        except Exception:
+            # Inconclusive. The download itself has far more retries than this
+            # check and reports real errors properly, so let it try.
+            return None, ''
+
+    def _scrape(self, task):
+        if self._blank_segment is not None:
+            return False
+        for attempt in range(2):
+            _blank_seen.hit = False
+            if super()._scrape(task):
+                return True
+            if self._cancel_job or not _blank_seen.hit:
+                return False  # ordinary failure: the normal retry rounds apply
+            if not attempt:
+                time.sleep(_SOURCE_RETRY_DELAY)
+        self._blank_segment = task[0]
+        return False
+
+    def _run_segment_round(self, tasks):
+        super()._run_segment_round(tasks)
+        if self._blank_segment is not None and not self._cancel_job:
+            # All writers have exited and the output lease is still held. The
+            # segments belong to a stream that cannot be finished, so do not
+            # leave gigabytes of them behind.
+            self._retire_cache()
+            raise SourceUnusableError(
+                f'is incomplete (segment {self._blank_segment + 1} is blank)')
+
+    def _record_delivery(self, name, skipped, existed):
+        try:
+            height = _media_height(self._get_video_savename())
+        except Exception:
+            height = None
+        quality = f'{height}p' if height else 'unknown quality'
+        if existed:
+            self.delivery_note = f'{quality}, already on disk'
+            return
+        note = f'{quality} from {_SOURCE_LABELS.get(name, name)}'
+        for better, better_height, reason in skipped:
+            if better_height and height and better_height > height:
+                note += f' ⚠ {better_height}p on {better} {reason}'
+                break
+        self.delivery_note = note
+        print(f'\n[SupJav] Delivered {note}', flush=True)
+
     def start_download(self):
         sources = getattr(self, '_hls_sources', None) or (
             [('HLS', self._m3u8url, getattr(self, '_extra_headers', {}))] if self._m3u8url else [])
         last_error = None
-        for index, (name, media_url, source_headers) in enumerate(sources):
+        skipped = []  # (name, height, reason) for every source that fell through
+        self.delivery_note = ''
+        try:
+            existed = self.is_target_video_exist()
+        except Exception:
+            existed = False
+        for name, media_url, source_headers in sources:
             self._hls_source_name = name
             self._m3u8url = media_url
             self._extra_headers = source_headers
+            self._blank_segment = None
+            height, reason = self._source_problem()
+            if reason and not self._cancel_job:
+                skipped.append((name, height, reason))
+                print(f'\n[SupJav] Skipping {name}: it {reason}.', flush=True)
+                continue
             try:
-                return super().start_download()
+                result = super().start_download()
+                if result:
+                    self._record_delivery(name, skipped, existed)
+                return result
             except StorageWriteError:
                 raise
             except Exception as exc:
                 if self._cancel_job:
                     raise
                 last_error = exc
-                if index + 1 >= len(sources) and not getattr(self, '_direct_url', None):
-                    raise
+                skipped.append((name, height, (
+                    str(exc) if isinstance(exc, SourceUnusableError)
+                    else 'could not be downloaded')))
                 print(f'\n[SupJav] {name} failed; trying the next playback source.', flush=True)
                 # Each source has its own fingerprinted cache; retain it for retry.
         if getattr(self, '_direct_url', None):
-            return self._download_direct()
+            result = self._download_direct()
+            if result:
+                self._record_delivery('ST', skipped, existed)
+            return result
+        if skipped and (last_error is None or isinstance(last_error, SourceUnusableError)):
+            raise SourceUnusableError('No complete source for this video: ' + '; '.join(
+                f'{name} {reason}' for name, _height, reason in skipped))
         if last_error:
             raise last_error
         return super().start_download()
