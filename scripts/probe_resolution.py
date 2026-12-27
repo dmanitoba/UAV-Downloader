@@ -51,7 +51,10 @@ import sys
 
 from uav_downloader import sites as M3U8Sites
 from uav_downloader.sites.base import _variant_height_bw
-from uav_downloader.sites.supjav import NoPlayableSourceError, _is_settled_failure
+from uav_downloader.sites.supjav import (
+    NoPlayableSourceError, SiteSupJav, _is_settled_failure)
+
+SiteSupJav.quick_look = True
 
 
 def _probe_supjav(site):
@@ -120,4 +123,8 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Not sys.exit(): that would wait for sample requests nobody needs any more.
+    _os._exit(code)
