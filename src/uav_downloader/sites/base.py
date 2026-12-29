@@ -1531,7 +1531,9 @@ class M3U8Crawler:
             getattr(self, 'segment_retry_max_delay', 6.0))))
         self._denied_indices = set()
         self._denial_deferred = 0
-        self._cached_at_start = total - self._job_total if self.respect_segment_denials else 0
+        # Count segments already on disk, so a resumed transfer (including an
+        # automatic slow-download retry) does not appear to start over.
+        self._cached_at_start = total - self._job_total
         if self._cached_at_start and getattr(self, '_progress_callback', None):
             self._progress_callback(self._cached_at_start, total, 0)
         for round_num in range(1, max_rounds + 1):

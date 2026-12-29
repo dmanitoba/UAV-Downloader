@@ -79,10 +79,15 @@ saved URL queue; Retry regenerates subtitles on the same local file.
 
 Slow-download requeue is optional and defaults to 0 (off). Set a KB/s threshold
 in Settings to inspect successive 60-second transfer windows, including stalls.
-UAV Browser restarts a slow transfer up to three times, then warns and continues.
-A restart discards transfer progress to avoid mixing different source streams.
+UAV Browser retries a slow transfer up to three times. If it is still slow, the
+video is paused, stays in the queue, and the next download starts. Resume it by
+hand to give it a fresh set of retries. Five good windows in a row also reset the
+count. HLS retries keep the downloaded segments when the playlist is the same;
+a different source stream starts clean. Direct downloads cannot resume, so a slow
+one is left alone when finishing is quicker than starting over at the threshold.
 Preparation, remux, completed transfers and subtitles are excluded. A global
-speed cap disables automatic requeue.
+speed cap suspends the check only when each active download's share of it is
+under twice the threshold.
 
 Destination I/O failures stop the download/subtitle queue without deleting
 validated chunks. Check free space and device health before explicitly retrying.

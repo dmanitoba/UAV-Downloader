@@ -265,27 +265,149 @@ def test_grace_starts_after_explicit_preparation_phase(clock):
     assert check(manager, task, clock[0] + 60)
 
 
-def test_three_requeues_then_flag_and_continue(clock, monkeypatch):
+def test_three_retries_then_pause_and_start_the_next_download(clock, monkeypatch):
     manager, item, task = active(clock)
+    manager._max_concurrent = 1
     monkeypatch.setattr(manager, '_start_download_thread', lambda task: None)
-    for expected in range(1, 4):
+    other = 'https://supjav.com/next.html'
+    manager.enqueue(other, DEST)
+    cleanups = []
+
+    def job():
+        return types.SimpleNamespace(
+            _bytes_downloaded=0,
+            cancel_download=lambda cleanup=True: cleanups.append(cleanup))
+
+    for expected in range(1, 5):
+        task.job = job()
         task.window_started = task.download_started = clock[0]
         item.state = '下載中'
         advance(clock, task)
         assert check(manager, task, clock[0])
-        assert manager.restart(URL, DEST, automatic=True, expected_task=task)
-        assert item.auto_requeues == expected
+        assert manager._restart_slow_download(task)
+        assert item.auto_requeues == min(expected, 3)
         manager._complete_download(task, '已取消')
-        task = manager._active[URL]
-        task.job = types.SimpleNamespace(_bytes_downloaded=0)
-    task.window_started = task.download_started = clock[0]
-    item.state = '下載中'
-    advance(clock, task)
-    assert not check(manager, task, clock[0])
-    assert item.auto_requeues == 3
-    assert item.state == '下載中'
+        if expected < 4:
+            assert list(manager._active) == [URL]
+            task = manager._active[URL]
+    assert item.state == '已暫停'
     assert item.error == T('slow_requeue_exhausted', n=3)
-    assert not task.cancelled.is_set()
+    assert list(manager._active) == [other]
+    assert URL in [i.url for i in manager.get_items()]
+    # Neither the retries nor the pause may discard downloaded segments.
+    assert cleanups == [False] * 4
+
+    manager._max_concurrent = 2
+    assert manager.resume(URL)
+    assert item.auto_requeues == 0
+
+
+def test_paused_slow_download_survives_an_app_restart(clock, tmp_path):
+    manager, item, task = active(clock)
+    item.auto_requeues = 3
+    item.progress = 55
+    advance(clock, task)
+    assert check(manager, task, clock[0])
+    assert manager._restart_slow_download(task)
+    manager._complete_download(task, '已取消')
+    path = str(tmp_path / 'queue.csv')
+    manager.save_csv(path)
+    reloaded = DownloadManager()
+    reloaded.load_csv(path)
+    [again] = reloaded.get_items()
+    assert (again.state, again.progress) == ('已暫停', 55)
+    assert again.error == T('slow_requeue_exhausted', n=3)
+
+
+def test_manual_requeue_still_starts_over(clock):
+    manager, item, task = active(clock)
+    cleanups = []
+    task.job.cancel_download = lambda cleanup=True: cleanups.append(cleanup)
+    assert manager.restart(URL, DEST)
+    assert cleanups == [True]
+
+
+def test_generous_speed_cap_keeps_the_monitor_running(clock, monkeypatch):
+    manager, item, task = active(clock, threshold=500)
+    monkeypatch.setattr(base.speed_limiter, '_limit_bps', 25 * 1024 * KB)
+    advance(clock, task, speed=188 * KB)
+    assert check(manager, task, clock[0])
+    assert manager._restart_slow_download(task)
+    assert item.auto_requeues == 1
+
+
+def test_speed_cap_is_judged_by_each_downloads_share(clock, monkeypatch):
+    manager, item, task = active(clock, threshold=500)
+    monkeypatch.setattr(base.speed_limiter, '_limit_bps', 1500 * KB)
+    with manager._lock:
+        assert not manager._speed_cap_explains_slowness_locked(500)
+        manager._active['other'] = object()
+        assert manager._speed_cap_explains_slowness_locked(500)
+
+
+def test_sustained_recovery_earns_fresh_retries_but_a_burst_does_not(clock):
+    manager, item, task = active(clock)
+    item.auto_requeues = 3
+    for _ in range(browse.SLOW_REQUEUE_RECOVERY_WINDOWS - 1):
+        advance(clock, task, speed=1000 * KB)
+        assert not check(manager, task, clock[0])
+    assert item.auto_requeues == 3
+    advance(clock, task, speed=1000 * KB)
+    assert not check(manager, task, clock[0])
+    assert item.auto_requeues == 0
+
+
+@pytest.mark.parametrize('percent,slow', [(10, True), (95, False)])
+def test_direct_download_near_its_end_is_left_to_finish(clock, percent, slow):
+    manager, item, task = active(clock, threshold=500)
+    task.job._progress_unit = task.monitor_unit = 'bytes'
+    task.prev_total = 1024 * 1024 * KB
+    task.last_done = task.prev_total * percent // 100
+    task.transferred_bytes = task.window_bytes = task.last_done
+    advance(clock, task, speed=200 * KB)
+    task.last_done = task.transferred_bytes
+    assert check(manager, task, clock[0]) is slow
+
+
+def test_stalled_direct_download_is_acted_on_even_near_its_end(clock):
+    manager, item, task = active(clock, threshold=500)
+    task.job._progress_unit = task.monitor_unit = 'bytes'
+    task.prev_total, task.last_done = 1000, 990
+    task.transferred_bytes = task.window_bytes = 990
+    advance(clock, task)
+    assert check(manager, task, clock[0])
+
+
+def test_user_pause_wins_over_a_pending_automatic_restart(clock, monkeypatch):
+    manager, item, task = active(clock)
+    monkeypatch.setattr(manager, '_start_download_thread', lambda task: None)
+    advance(clock, task)
+    assert check(manager, task, clock[0])
+    assert manager._restart_slow_download(task)
+    assert manager.pause(URL)
+    manager._complete_download(task, '已取消')
+    assert item.state == '已暫停'
+    assert item.error == ''
+    assert not manager._active and not manager._pending
+
+
+@pytest.mark.parametrize('guard', ['user', 'complete', 'disabled', 'replaced'])
+def test_automatic_pause_rechecks_the_decision(clock, guard):
+    manager, item, task = active(clock)
+    item.auto_requeues = 3
+    advance(clock, task)
+    assert check(manager, task, clock[0])
+    if guard == 'user':
+        task.cancelled.set()
+    elif guard == 'complete':
+        task.transfer_complete = True
+    elif guard == 'disabled':
+        manager._slow_requeue_kbps_getter = lambda: 0
+    else:
+        manager._active[URL] = _DownloadTask(URL, DEST, manager._cancel_epoch)
+    assert not manager._restart_slow_download(task)
+    assert item.state == '下載中'
+    assert not task.pause_requested
 
 
 def test_manual_restart_and_new_enqueue_reset_counter(clock, monkeypatch):
